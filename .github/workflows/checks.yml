@@ -54,3 +54,19 @@ jobs:
         with:
           command: clippy
           args: -- -D warnings
+
+  actionlint:
+    name: Workflow files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Download actionlint
+        run: |
+          curl -fsSL -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          tar -xzf actionlint.tar.gz actionlint
+
+      - name: Check workflow files
+        run: ./actionlint -color
