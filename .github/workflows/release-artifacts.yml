@@ -1,5 +1,6 @@
-# Builds the release binaries, attaches them to the GitHub release that
-# release-please created for this tag, and publishes the crate.
+# Builds the release binaries and attaches them to the GitHub release that
+# release-please created for this tag. The crate itself is published by the
+# release-please workflow.
 #
 # Trigger: this runs when the release-please workflow COMPLETES, not on
 # `push: tags`. release-please creates the tag (and the release) using
@@ -7,16 +8,14 @@
 # triggered by GITHUB_TOKEN (the only exceptions are workflow_dispatch and
 # repository_dispatch). By the time a release-please run finishes
 # successfully, the tag exists, so we detect it on the head commit of that
-# run. workflow_dispatch (with an explicit tag) is available to backfill
-# assets on an already-published release.
+# run. Only runs started by a push count: a manual release-please run (to
+# retry a crates.io publish) builds nothing. workflow_dispatch (with an
+# explicit tag) is available to backfill assets on an already-published
+# release.
 #
 # Binaries are named bacup-<target triple>, the name the
 # [package.metadata.binstall] section of Cargo.toml points to, so
 # `cargo binstall bacup` downloads them instead of compiling.
-#
-# The crate is published with crates.io trusted publishing (OIDC): no
-# token is stored in the repository. It must be enabled once on crates.io
-# for this repository and this workflow file (release-artifacts.yml).
 name: release-artifacts
 
 on:
@@ -34,7 +33,7 @@ permissions:
 
 jobs:
   detect:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.find.outputs.tag }}
@@ -124,42 +123,3 @@ jobs:
           tag_name: ${{ needs.detect.outputs.tag }}
           files: dist/*
           generate_release_notes: false
-
-  publish:
-    # After the binaries are attached, so `cargo binstall` finds them as soon
-    # as the new version is on crates.io.
-    needs: [detect, release]
-    if: needs.detect.outputs.tag != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.detect.outputs.tag }}
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.17
-        with:
-          rustflags: ""
-      - name: Skip if this version is already on crates.io
-        id: exists
-        env:
-          TAG: ${{ needs.detect.outputs.tag }}
-        run: |
-          status=$(curl -s -o /dev/null -w '%{http_code}' \
-            -A "bacup-release-workflow (github.com/galeone/bacup)" \
-            "https://crates.io/api/v1/crates/bacup/${TAG#v}")
-          echo "crates.io answered $status for ${TAG#v}"
-          if [ "$status" = "200" ]; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: rust-lang/crates-io-auth-action@v1
-        if: steps.exists.outputs.published == 'false'
-        id: auth
-      - name: Publish
-        if: steps.exists.outputs.published == 'false'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked

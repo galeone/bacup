@@ -1,4 +1,5 @@
-# Cuts a new release from conventional commits on main.
+# Cuts a new release from conventional commits on main, and publishes it to
+# crates.io.
 #
 # Versioning rule (release-please / Conventional Commits):
 #   fix:  ...  ->  patch   (0.3.1 -> 0.3.2)
@@ -11,13 +12,26 @@
 #
 # release-please keeps a release PR open that bumps Cargo.toml, Cargo.lock
 # and CHANGELOG.md. Merging it creates the tag (vX.Y.Z) and the GitHub
-# release; the release-artifacts workflow then attaches the binaries and
-# publishes the crate.
+# release; the publish job below then publishes the crate, and the
+# release-artifacts workflow attaches the binaries.
+#
+# The publish job lives here, not in release-artifacts.yml: crates.io trusted
+# publishing (OIDC, no stored token) refuses `workflow_run`, the trigger
+# release-artifacts needs. It must be enabled once on crates.io for this
+# repository and this workflow file (release-please.yml).
+#
+# workflow_dispatch with a tag publishes that tag, e.g. to retry a failed
+# publish. Without a tag it only runs release-please.
 name: release-please
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to crates.io (e.g. v1.0.0)"
+        required: false
 
 permissions:
   contents: write
@@ -26,9 +40,72 @@ permissions:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v5
+        id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: tag
+        # The dispatch input goes through env, never into the script text,
+        # and is checked against the release tag shape.
+        env:
+          CREATED_TAG: ${{ needs.release-please.outputs.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${CREATED_TAG:-$INPUT_TAG}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "refusing tag '$tag': want vX.Y.Z" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1.17
+        with:
+          rustflags: ""
+      - name: Check the tag matches Cargo.toml
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bacup") | .version')
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - name: Skip if this version is already on crates.io
+        id: exists
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "bacup-release-workflow (github.com/galeone/bacup)" \
+            "https://crates.io/api/v1/crates/bacup/${TAG#v}")
+          echo "crates.io answered $status for ${TAG#v}"
+          if [ "$status" = "200" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.exists.outputs.published == 'false'
+        id: auth
+      - name: Publish
+        if: steps.exists.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
