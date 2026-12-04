@@ -29,7 +29,7 @@ use tempfile::NamedTempFile;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-use log::info;
+use log::{info, warn};
 
 use super::super::disks;
 use super::aws::AwsError;
@@ -74,6 +74,77 @@ impl fmt::Display for Error {
     }
 }
 
+/// Adds `src` and everything below it to `builder` under the name `name`,
+/// like `tokio_tar::Builder::append_dir_all` (symlinks followed).
+///
+/// A folder that is being written while it's archived can lose files
+/// between the moment they are listed and the moment they are read. Like
+/// GNU tar ("file removed before we read it"), such paths are skipped and
+/// returned instead of failing the whole archive. Skipping is safe: a path
+/// can only vanish at `stat`, `read_dir` or `open`, all before its header is
+/// written. Any other error names the path it happened on.
+async fn append_dir_tolerant<W>(
+    builder: &mut tokio_tar::Builder<W>,
+    name: &Path,
+    src: &Path,
+) -> std::io::Result<Vec<PathBuf>>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    use std::io::ErrorKind::NotFound;
+    let context = |e: std::io::Error, what: &str, path: &Path| -> std::io::Error {
+        std::io::Error::new(e.kind(), format!("{} {}: {}", what, path.display(), e))
+    };
+
+    let mut vanished = Vec::new();
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let dest = name.join(current.strip_prefix(src).unwrap());
+        let stat = match fs::metadata(&current).await {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == NotFound => {
+                vanished.push(current);
+                continue;
+            }
+            Err(e) => return Err(context(e, "reading metadata of", &current)),
+        };
+        if stat.is_dir() {
+            let mut entries = match fs::read_dir(&current).await {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == NotFound => {
+                    vanished.push(current);
+                    continue;
+                }
+                Err(e) => return Err(context(e, "listing", &current)),
+            };
+            let mut children = Vec::new();
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|e| context(e, "listing", &current))?
+            {
+                children.push(entry.path());
+            }
+            match builder.append_dir(&dest, &current).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == NotFound => {
+                    vanished.push(current);
+                    continue;
+                }
+                Err(e) => return Err(context(e, "archiving", &current)),
+            }
+            stack.extend(children);
+        } else {
+            match builder.append_path_with_name(&current, &dest).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == NotFound => vanished.push(current),
+                Err(e) => return Err(context(e, "archiving", &current)),
+            }
+        }
+    }
+    Ok(vanished)
+}
+
 #[async_trait]
 pub trait Remote: DynClone + Send + Sync {
     async fn upload_file(&self, path: &Path, remote_path: &Path) -> Result<(), Error>;
@@ -113,10 +184,23 @@ pub trait Remote: DynClone + Send + Sync {
         let encoder = GzipEncoder::new(file);
 
         let mut builder = tokio_tar::Builder::new(encoder);
-        builder
-            .append_dir_all(path.file_name().unwrap(), path)
-            .await
-            .map_err(Error::LocalError)?;
+        let vanished =
+            append_dir_tolerant(&mut builder, Path::new(path.file_name().unwrap()), path)
+                .await
+                .map_err(Error::LocalError)?;
+        if !vanished.is_empty() {
+            warn!(
+                "{} path(s) under {} were removed while archiving and are not in the archive, e.g. {}",
+                vanished.len(),
+                path.display(),
+                vanished
+                    .iter()
+                    .take(3)
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         info!("Added items to archive");
 
         let mut encoder = builder.into_inner().await?;
@@ -200,5 +284,117 @@ pub trait Remote: DynClone + Send + Sync {
             now.format("%Y-%m-%d-%H.%M.%S"),
             remote_path.file_name().unwrap().to_str().unwrap()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn archive(src: &Path) -> (Vec<String>, Vec<PathBuf>) {
+        let mut builder = tokio_tar::Builder::new(Vec::new());
+        let vanished = append_dir_tolerant(&mut builder, Path::new("root"), src)
+            .await
+            .unwrap();
+        let bytes = builder.into_inner().await.unwrap();
+        let mut archive = tokio_tar::Archive::new(bytes.as_slice());
+        let mut names = Vec::new();
+        let mut entries = archive.entries().unwrap();
+        use futures::StreamExt;
+        while let Some(entry) = entries.next().await {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            let mut body = String::new();
+            entry.read_to_string(&mut body).await.unwrap();
+            names.push(if body.is_empty() {
+                name
+            } else {
+                format!("{}={}", name, body)
+            });
+        }
+        names.sort();
+        (names, vanished)
+    }
+
+    #[tokio::test]
+    async fn archives_the_whole_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("top.txt"), "1").unwrap();
+        std::fs::write(dir.path().join("a/b/deep.txt"), "2").unwrap();
+        let (names, vanished) = archive(dir.path()).await;
+        assert_eq!(
+            names,
+            vec![
+                "root/",
+                "root/a",
+                "root/a/b",
+                "root/a/b/deep.txt=2",
+                "root/top.txt=1"
+            ]
+        );
+        assert!(vanished.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_path_gone_before_it_is_read_is_skipped() {
+        // A symlink to a file that no longer exists fails exactly like a file
+        // deleted between listing and reading: NotFound on stat.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kept.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("deleted.txt"), dir.path().join("gone"))
+            .unwrap();
+        let (names, vanished) = archive(dir.path()).await;
+        assert_eq!(names, vec!["root/", "root/kept.txt=ok"]);
+        assert_eq!(vanished, vec![dir.path().join("gone")]);
+    }
+
+    #[tokio::test]
+    async fn files_deleted_while_archiving_do_not_fail_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 0..20 {
+            let sub = dir.path().join(format!("d{}", d));
+            std::fs::create_dir(&sub).unwrap();
+            for f in 0..200 {
+                std::fs::write(sub.join(format!("f{}", f)), "x").unwrap();
+            }
+        }
+        let root = dir.path().to_path_buf();
+        let deleter = tokio::task::spawn_blocking(move || {
+            for d in (0..20).rev() {
+                let _ = std::fs::remove_dir_all(root.join(format!("d{}", d)));
+            }
+        });
+        let mut builder = tokio_tar::Builder::new(Vec::new());
+        let result = append_dir_tolerant(&mut builder, Path::new("root"), dir.path()).await;
+        deleter.await.unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        // Whatever was archived is a valid tar.
+        let bytes = builder.into_inner().await.unwrap();
+        let mut archive = tokio_tar::Archive::new(bytes.as_slice());
+        use futures::StreamExt;
+        let mut entries = archive.entries().unwrap();
+        while let Some(entry) = entries.next().await {
+            entry.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn other_errors_name_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            return; // running as root: nothing is unreadable
+        }
+        let mut builder = tokio_tar::Builder::new(Vec::new());
+        let err = append_dir_tolerant(&mut builder, Path::new("root"), dir.path())
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.to_string().contains("locked"), "{}", err);
     }
 }
