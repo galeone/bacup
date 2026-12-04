@@ -1,0 +1,34 @@
+# Cuts a new release from conventional commits on main.
+#
+# Versioning rule (release-please / Conventional Commits):
+#   fix:  ...  ->  patch   (0.3.1 -> 0.3.2)
+#   feat:  ...  ->  minor   (0.3.1 -> 0.4.0)
+#   BREAKING CHANGE footer or `!` (e.g. `feat!:`)  ->  major
+#
+# Any other commit type (chore/docs/ci/...) does not bump the version on its
+# own; it is folded into the next release's changelog. A `Release-As: X.Y.Z`
+# footer forces a version.
+#
+# release-please keeps a release PR open that bumps Cargo.toml, Cargo.lock
+# and CHANGELOG.md. Merging it creates the tag (vX.Y.Z) and the GitHub
+# release; the release-artifacts workflow then attaches the binaries and
+# publishes the crate.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

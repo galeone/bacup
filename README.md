@@ -259,9 +259,19 @@ Pick `max_age` from the writer's schedule, not the backup's: the time between th
 
 ## Installation & service setup
 
+On Linux (x86_64 and aarch64), download the prebuilt binary of the latest release with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), with no Rust toolchain needed:
+
 ```
-cargo install bacup
+cargo binstall bacup
 ```
+
+or build it from source:
+
+```
+cargo install bacup --locked
+```
+
+The binaries are also attached to each [GitHub release](https://github.com/galeone/bacup/releases), with their SHA-256 checksums.
 
 Then put the `config.toml` file in `$HOME/.bacup/config.toml`.
 
@@ -293,6 +303,14 @@ cargo install --path .
 Useful before wiring the new version into the systemd service, or to quickly verify a fix on a real backup. When a release you like is out, `cargo install bacup` puts the released binary back.
 
 Alternatively, `cargo build --release` leaves the binary at `target/release/bacup` without touching the installed one — handy for a one-off run (it still reads `$HOME/.bacup/config.toml`).
+
+### Releases
+
+Releases are automated with [release-please](https://github.com/googleapis/release-please), from [Conventional Commits](https://www.conventionalcommits.org/) on `main`:
+
+- `fix: ...` releases a patch (0.3.1 → 0.3.2), `feat: ...` a minor version (0.3.1 → 0.4.0), and `feat!: ...` or a `BREAKING CHANGE:` footer a major one. Other types (`docs:`, `ci:`, `chore:`, `refactor:`, `test:`) don't release on their own.
+- release-please keeps a release PR open that bumps the version and `CHANGELOG.md`. Merging it tags the release; the binaries are then built and attached to it, and the crate is published to crates.io.
+- With merge commits, every commit of the branch counts, so write each one as a conventional commit. With squash merges, the PR title is the commit.
 
 ## Remote configuration
 
