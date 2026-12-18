@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use std::string::String;
 
@@ -133,6 +134,19 @@ async fn main() -> Result<(), i32> {
     }
 }
 
+/// Waits between the attempts to reach a remote at startup, about 2 minutes
+/// in all: at boot the network can be up before DNS answers.
+const STARTUP_RETRY_DELAYS: [Duration; 8] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+];
+
 /// Configures remotes, services and backups, and starts the scheduler.
 /// Returns the error message of the first thing that can't be set up.
 async fn start(config: Config) -> Result<JobScheduler, String> {
@@ -141,7 +155,9 @@ async fn start(config: Config) -> Result<JobScheduler, String> {
     match config.aws {
         Some(aws) => {
             for (bucket_name, bucket_config) in aws {
-                match AwsBucket::new(bucket_config, &bucket_name).await {
+                match AwsBucket::new_with_retry(bucket_config, &bucket_name, &STARTUP_RETRY_DELAYS)
+                    .await
+                {
                     Ok(remote) => {
                         remotes.insert(format!("aws.{}", bucket_name), Box::new(remote));
                         info!("Remote aws.{} configured", bucket_name);
