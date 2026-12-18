@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::{ByteStream, Length};
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_sdk_s3::Client;
@@ -22,6 +24,7 @@ use crate::config::AwsConfig;
 use crate::remotes::remote;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -43,8 +46,40 @@ struct Bucket {
 #[derive(Debug)]
 pub enum AwsError {
     RemoteError(Box<aws_sdk_s3::Error>),
+    /// The request never got an answer from S3: DNS, connect or I/O
+    /// failure, timeout, or a 5xx. Retrying later may succeed.
+    Unreachable(Box<aws_sdk_s3::Error>),
     LocalError(io::Error),
     GenericError(String),
+}
+
+impl AwsError {
+    /// Whether the error is a network failure that may go away on its own
+    /// (e.g. DNS not ready yet at boot), as opposed to a configuration error.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, AwsError::Unreachable(_))
+    }
+
+    /// Converts a failed request, keeping apart the errors where S3 was not
+    /// reached from the ones S3 answered (bad credentials, missing bucket...).
+    fn from_request<E>(error: SdkError<E, HttpResponse>) -> AwsError
+    where
+        aws_sdk_s3::Error: From<SdkError<E, HttpResponse>>,
+    {
+        let unreachable = match &error {
+            SdkError::DispatchFailure(_)
+            | SdkError::TimeoutError(_)
+            | SdkError::ResponseError(_) => true,
+            SdkError::ServiceError(context) => context.raw().status().is_server_error(),
+            _ => false,
+        };
+        let error = Box::new(aws_sdk_s3::Error::from(error));
+        if unreachable {
+            AwsError::Unreachable(error)
+        } else {
+            AwsError::RemoteError(error)
+        }
+    }
 }
 
 impl From<io::Error> for AwsError {
@@ -76,13 +111,7 @@ impl Bucket {
             if let Some(token) = &continuation_token {
                 lister = lister.continuation_token(token);
             }
-            let response = lister.send().await;
-            if response.is_err() {
-                return Err(AwsError::RemoteError(Box::new(
-                    response.err().unwrap().into(),
-                )));
-            }
-            let response = response.unwrap();
+            let response = lister.send().await.map_err(AwsError::from_request)?;
             for res in response.contents.iter() {
                 for object in res {
                     ret.push(object.key.as_ref().unwrap().to_owned());
@@ -318,6 +347,17 @@ impl Bucket {
 
 impl AwsBucket {
     pub async fn new(config: AwsConfig, bucket_name: &str) -> Result<AwsBucket, AwsError> {
+        Self::new_with_retry(config, bucket_name, &[]).await
+    }
+
+    /// Like `new`, but when the bucket can't be reached (see
+    /// `AwsError::is_transient`) the check is retried after each of `delays`.
+    /// Errors S3 answers with, like invalid credentials, fail at once.
+    pub async fn new_with_retry(
+        config: AwsConfig,
+        bucket_name: &str,
+        delays: &[Duration],
+    ) -> Result<AwsBucket, AwsError> {
         let region = Region::new(config.region);
         let mut builder =
             aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region);
@@ -344,7 +384,23 @@ impl AwsBucket {
         };
 
         // Perform a listing request to check if the configuration is ok
-        bucket.list("").await?;
+        let mut delays = delays.iter();
+        loop {
+            match bucket.list("").await {
+                Ok(_) => break,
+                Err(error) if error.is_transient() => match delays.next() {
+                    Some(delay) => {
+                        warn!(
+                            "Bucket {} unreachable, retrying in {:?}: {:?}",
+                            bucket_name, delay, error
+                        );
+                        tokio::time::sleep(*delay).await;
+                    }
+                    None => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
+        }
         Ok(AwsBucket {
             name: String::from(bucket_name),
             bucket,
@@ -468,5 +524,112 @@ impl remote::Remote for AwsBucket {
             remote_path.display()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn config(endpoint: String) -> AwsConfig {
+        AwsConfig {
+            region: "us-east-1".to_string(),
+            endpoint: Some(endpoint),
+            access_key: "key".to_string(),
+            secret_key: "secret".to_string(),
+            force_path_style: Some(true),
+        }
+    }
+
+    const DELAYS: [Duration; 3] = [Duration::from_millis(10); 3];
+
+    /// A fake S3 that answers the i-th request (from 0) with `reply(i)`.
+    /// Returns its endpoint and the number of requests served.
+    async fn fake_s3(reply: fn(usize) -> (u16, &'static str)) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let (status, body) = reply(counter.fetch_add(1, Ordering::SeqCst));
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (endpoint, served)
+    }
+
+    const LISTING: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>backups</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+    const DENIED: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidAccessKeyId</Code><Message>denied</Message></Error>";
+    const UNAVAILABLE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>busy</Message></Error>";
+
+    #[tokio::test]
+    async fn a_closed_port_is_transient() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = AwsBucket::new(config(endpoint), "backups")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_transient(), "{:?}", error);
+    }
+
+    #[tokio::test]
+    async fn invalid_credentials_are_not_retried() {
+        let (endpoint, served) = fake_s3(|_| (403, DENIED)).await;
+        let error = AwsBucket::new_with_retry(config(endpoint), "backups", &DELAYS)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.is_transient(), "{:?}", error);
+        assert!(format!("{:?}", error).contains("InvalidAccessKeyId"));
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_until_the_bucket_answers() {
+        // The SDK makes 3 attempts per request on its own: the first check
+        // fails on 503s 0-2, the retried one gets a 503 and then the listing.
+        let (endpoint, served) = fake_s3(|i| {
+            if i < 4 {
+                (503, UNAVAILABLE)
+            } else {
+                (200, LISTING)
+            }
+        })
+        .await;
+        AwsBucket::new_with_retry(config(endpoint), "backups", &DELAYS)
+            .await
+            .unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_the_retries_run_out() {
+        let (endpoint, _) = fake_s3(|_| (503, UNAVAILABLE)).await;
+        let error = AwsBucket::new_with_retry(config(endpoint), "backups", &DELAYS[..1])
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_transient(), "{:?}", error);
     }
 }
